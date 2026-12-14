@@ -157,6 +157,11 @@ version = "0.1.0"
 [[package]]
 name = "oxhold-runtime"
 version = "0.1.0"
+dependencies = [
+ "oxhold-common",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "oxhold-shim"
