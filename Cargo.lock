@@ -178,6 +178,7 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "oxhold-common",
+ "rustix",
  "serde",
  "serde_json",
 ]
