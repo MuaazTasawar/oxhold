@@ -1,5 +1,6 @@
 //! Oxhold's OCI-compatible container runtime.
 
+pub mod cgroups;
 pub mod devices;
 pub mod mounts;
 pub mod namespaces;
