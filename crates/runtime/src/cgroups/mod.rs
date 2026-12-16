@@ -14,16 +14,21 @@
 //!    process supervisor does this from `Supervisor::init_created`.
 //! 4. [`Cgroup::remove`] kills anything left and deletes the directory.
 //!
-//! This module handles the CPU, cpuset and memory controllers. The I/O, PIDs
-//! and freezer controllers are added in the next phase. Device access rules
-//! (`resources.devices`) are not part of the cgroup files handled here.
+//! Controllers handled here: CPU and cpuset ([`cpu`]), memory ([`memory`]),
+//! block I/O ([`io`]) and PIDs ([`pids`]). Pausing a container uses the
+//! freezer in [`freezer`], which is part of every cgroup and needs no
+//! controller. Device access rules (`resources.devices`) are not part of the
+//! cgroup files handled here.
 
 pub mod cpu;
+pub mod freezer;
+pub mod io;
 pub mod memory;
+pub mod pids;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self as stdio, Write};
 use std::path::{Component, Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
@@ -130,6 +135,11 @@ impl Cgroup {
         self.path.is_dir()
     }
 
+    /// Whether the cgroup has a control file with this name.
+    pub fn has_file(&self, file: &str) -> bool {
+        self.path.join(file).exists()
+    }
+
     /// Creates the cgroup and enables `controllers` in every ancestor, so the
     /// controllers' files exist in the new cgroup. Fails with a conflict if
     /// the cgroup itself already exists. Ancestors may already exist.
@@ -141,9 +151,9 @@ impl Cgroup {
             dir.push(component);
             match fs::create_dir(&dir) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && index + 1 < count => {
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(error)
+                    if error.kind() == stdio::ErrorKind::AlreadyExists && index + 1 < count => {}
+                Err(error) if error.kind() == stdio::ErrorKind::AlreadyExists => {
                     return Err(Error::Conflict(format!(
                         "cgroup {} already exists",
                         dir.display()
@@ -201,7 +211,7 @@ impl Cgroup {
     pub fn kill_all(&self) -> Result<()> {
         match write_file(&self.path.join("cgroup.kill"), "1") {
             Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == stdio::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("failed to write cgroup.kill in {}", self.path.display())
@@ -285,10 +295,12 @@ impl Cgroup {
     }
 }
 
-/// The validated settings for the controllers handled in this phase.
+/// The validated settings for every controller handled by this module.
 struct Limits {
     cpu: cpu::Plan,
     memory: memory::Plan,
+    block_io: io::Plan,
+    pids: pids::Plan,
 }
 
 impl Limits {
@@ -305,18 +317,38 @@ impl Limits {
             .map(memory::Plan::from_spec)
             .transpose()?
             .unwrap_or_default();
-        Ok(Self { cpu, memory })
+        let block_io = resources
+            .block_io
+            .as_ref()
+            .map(io::Plan::from_spec)
+            .transpose()?
+            .unwrap_or_default();
+        let pids = resources
+            .pids
+            .as_ref()
+            .map(pids::Plan::from_spec)
+            .unwrap_or_default();
+        Ok(Self {
+            cpu,
+            memory,
+            block_io,
+            pids,
+        })
     }
 
     fn controllers(&self) -> Vec<Controller> {
         let mut controllers = self.cpu.required();
         controllers.extend(self.memory.required());
+        controllers.extend(self.block_io.required());
+        controllers.extend(self.pids.required());
         controllers
     }
 
     fn write(&self, cgroup: &Cgroup) -> Result<()> {
         self.cpu.write(cgroup)?;
-        self.memory.write(cgroup)
+        self.memory.write(cgroup)?;
+        self.block_io.write(cgroup)?;
+        self.pids.write(cgroup)
     }
 }
 
@@ -366,8 +398,8 @@ fn enable_controllers(dir: &Path, wanted: &[Controller]) -> Result<()> {
             continue;
         }
         if !available.iter().any(|word| word == name) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(stdio::Error::new(
+                stdio::ErrorKind::Unsupported,
                 format!(
                     "the {name} controller is not available in {}",
                     dir.display()
@@ -392,7 +424,7 @@ fn read_words(path: &Path) -> Result<Vec<String>> {
     Ok(text.split_whitespace().map(str::to_owned).collect())
 }
 
-fn write_file(path: &Path, value: &str) -> io::Result<()> {
+fn write_file(path: &Path, value: &str) -> stdio::Result<()> {
     let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
     file.write_all(value.as_bytes())
 }
@@ -405,7 +437,7 @@ fn parse_number(file: &str, text: &str) -> Result<u64> {
 }
 
 fn invalid_data<T>(message: String) -> Result<T> {
-    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+    Err(stdio::Error::new(stdio::ErrorKind::InvalidData, message))
         .with_context(|| "unexpected cgroup file contents".to_string())
 }
 
@@ -414,7 +446,7 @@ fn invalid_data<T>(message: String) -> Result<T> {
 fn remove_tree(path: &Path) -> Result<()> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == stdio::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error).with_context(|| format!("failed to list {}", path.display()));
         }
@@ -431,8 +463,10 @@ fn remove_tree(path: &Path) -> Result<()> {
     for _ in 0..REMOVE_ATTEMPTS {
         match fs::remove_dir(path) {
             Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => sleep(REMOVE_DELAY),
+            Err(error) if error.kind() == stdio::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == stdio::ErrorKind::ResourceBusy => {
+                sleep(REMOVE_DELAY);
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("failed to remove cgroup {}", path.display()));
@@ -584,6 +618,14 @@ mod tests {
     }
 
     #[test]
+    fn has_file_checks_control_files() {
+        let mount = FakeMount::new("cpu");
+        let cgroup = mount.leaf("box", &["cpu.max"]);
+        assert!(cgroup.has_file("cpu.max"));
+        assert!(!cgroup.has_file("memory.max"));
+    }
+
+    #[test]
     fn read_helpers() {
         let mount = FakeMount::new("cpu memory");
         let cgroup = mount.leaf("box", &["memory.max", "cpu.stat"]);
@@ -624,15 +666,34 @@ mod tests {
 
     #[test]
     fn update_writes_plan() {
-        let mount = FakeMount::new("cpu memory");
-        let cgroup = mount.leaf("box", &["cpu.weight", "cpu.max", "memory.max"]);
+        let mount = FakeMount::new("cpu memory pids");
+        let cgroup = mount.leaf("box", &["cpu.weight", "cpu.max", "memory.max", "pids.max"]);
         let resources = resources(
-            r#"{"cpu":{"shares":1024,"quota":50000,"period":100000},"memory":{"limit":1048576}}"#,
+            r#"{"cpu":{"shares":1024,"quota":50000,"period":100000},"memory":{"limit":1048576},"pids":{"limit":64}}"#,
         );
         cgroup.update(&resources).unwrap();
         assert_eq!(cgroup.read("cpu.weight").unwrap(), "39");
         assert_eq!(cgroup.read("cpu.max").unwrap(), "50000 100000");
         assert_eq!(cgroup.read("memory.max").unwrap(), "1048576");
+        assert_eq!(cgroup.read("pids.max").unwrap(), "64");
+    }
+
+    #[test]
+    fn limits_collect_controllers() {
+        let resources = resources(
+            r#"{"cpu":{"shares":512,"cpus":"0"},"memory":{"limit":1048576},"blockIO":{"weight":100},"pids":{"limit":10}}"#,
+        );
+        let limits = Limits::new(&resources).unwrap();
+        assert_eq!(
+            limits.controllers(),
+            vec![
+                Controller::Cpu,
+                Controller::Cpuset,
+                Controller::Memory,
+                Controller::Io,
+                Controller::Pids
+            ]
+        );
     }
 
     #[test]
@@ -678,12 +739,13 @@ mod tests {
         let _cleanup = Cleanup(cgroup.clone());
 
         let resources = resources(
-            r#"{"cpu":{"shares":512,"quota":50000,"period":100000},"memory":{"limit":67108864}}"#,
+            r#"{"cpu":{"shares":512,"quota":50000,"period":100000},"memory":{"limit":67108864},"pids":{"limit":100}}"#,
         );
         cgroup.setup(&resources)?;
         assert_eq!(cgroup.read("cpu.weight")?, "20");
         assert_eq!(cgroup.read("cpu.max")?, "50000 100000");
         assert_eq!(cgroup.read_limit("memory.max")?, Some(67_108_864));
+        assert_eq!(cgroup.read_limit("pids.max")?, Some(100));
 
         let sleeper = Sleeper(
             Command::new("sleep")
@@ -694,7 +756,13 @@ mod tests {
         let pid = Pid::from_raw(i32::try_from(sleeper.0.id()).expect("pid fits in i32"));
         cgroup.add_process(pid)?;
         assert_eq!(cgroup.procs()?, vec![pid]);
+        assert_eq!(pids::current(&cgroup)?, 1);
         assert_eq!(memory::oom_kill_count(&cgroup)?, 0);
+
+        freezer::freeze(&cgroup)?;
+        assert!(freezer::is_frozen(&cgroup)?);
+        freezer::thaw(&cgroup)?;
+        assert!(!freezer::is_frozen(&cgroup)?);
 
         cgroup.kill_all()?;
         drop(sleeper);
